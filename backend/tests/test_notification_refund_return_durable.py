@@ -1,0 +1,575 @@
+"""Issue #110 R1+R2: refund/return notifications via the outbox, durable replay.
+
+R1 pins run the REAL settle / transition_return paths (never direct enqueue)
+and assert one outbox row + rendered mail. R2 pins inject enqueue failure at
+money/transition sites: the operation commits, intent persists, replay
+delivers exactly once, poison dead-letters with an alert after the bound.
+On base (pre-PR) none of this existed: enqueue failure lost the mail (the
+pre-existing ``outbox count == 0`` pins) and refund/return had no events.
+"""
+
+from decimal import Decimal
+from unittest import mock
+
+from django.contrib.auth.models import User
+from django.core import mail
+from django.test import RequestFactory, tag
+from django.utils import timezone
+
+from common import notifications
+from common.models import AuditEvent, NotificationIntent, NotificationOutbox
+from common.testing import ApiTestCase
+from orders.events import notify_transition
+from orders.models import Order, Refund, ReturnRequest
+from orders.refunds import _Reservation, _settle_refund
+from orders.returns import transition_return
+
+
+def _order(user, total="900.00", number="ORD-110-900", **kw):
+    defaults = dict(
+        user=user,
+        full_name="Durable Buyer",
+        phone="9876543210",
+        address="12 Rose Lane",
+        city="Mumbai",
+        state="Maharashtra",
+        pincode="400001",
+        total_amount=Decimal(total),
+        order_number=number,
+    )
+    defaults.update(kw)
+    return Order.objects.create(**defaults)
+
+
+@tag("notifications")
+class RefundSettledNotificationTests(ApiTestCase):
+    def setUp(self):
+        self.finance = User.objects.create_user(
+            "dur-fin", "durfin@example.com", "S3cure-Passphrase!"
+        )
+        self.finance.is_staff = True
+        self.finance.save(update_fields=["is_staff"])
+
+    def _settle(self, order, amount="100.00", gateway_id="rfnd_DUR110"):
+        refund = Refund.objects.create(
+            order=order,
+            amount=Decimal(amount),
+            reason="durability pin",
+            kind=Refund.Kind.PARTIAL,
+            status=Refund.Status.PENDING,
+            actor=self.finance,
+        )
+        request = RequestFactory().post("/")
+        request.user = self.finance
+        return _settle_refund(
+            reservation=_Reservation(
+                refund=refund,
+                order=order,
+                remaining=order.refundable_remaining,
+                replayed=False,
+            ),
+            gateway_refund_id=gateway_id,
+            request=request,
+            source="test",
+            on_settled=None,
+        )
+
+    def _captured(self, user):
+        return _order(
+            user,
+            status="confirmed",
+            payment_status="captured",
+            paid_at=timezone.now(),
+            razorpay_order_id="order_DUR110",
+            razorpay_payment_id="pay_DUR110",
+        )
+
+    def test_settle_enqueues_exactly_one_refund_mail(self):
+        buyer = self.make_user("dur-buyer")
+        order = self._captured(buyer)
+        receipt = self._settle(order)
+        self.assertEqual(receipt.refund.status, "processed")
+        rows = NotificationOutbox.objects.filter(event_type="refund.settled")
+        self.assertEqual(rows.count(), 1)
+        row = rows.get()
+        self.assertTrue(row.payload["refund_amount"].startswith("100.00 "))
+        self.assertEqual(row.payload["order"]["pk"], order.pk)
+        self.assertEqual(
+            NotificationIntent.objects.get().status, NotificationIntent.Status.DONE
+        )
+        self.assertEqual(notifications.drain_notifications().sent, 1)
+        self.assertEqual(len(mail.outbox), 1)
+        msg = mail.outbox[0]
+        self.assertEqual(msg.to, [buyer.email])
+        self.assertEqual(
+            msg.subject,
+            f"Your Perfume Store order {order.order_number} refund has been settled",
+        )
+        self.assertIn("Your refund has been settled!", msg.body)
+        self.assertIn(f"Order number: {order.order_number}", msg.body)
+        self.assertIn("Refund amount: 100.00", msg.body)
+
+    def test_two_equal_refunds_two_mails_replay_and_echo_still_one_each(self):
+        # Devin #194: occurrence distinguishes equal-value refunds end to end.
+        buyer = self.make_user("dur-two-refunds")
+        order = self._captured(buyer)
+        self._settle(order, gateway_id="rfnd_A110")
+        self._settle(order, gateway_id="rfnd_B110")
+        rows = NotificationOutbox.objects.filter(event_type="refund.settled")
+        self.assertEqual(rows.count(), 2)
+        self.assertEqual(
+            NotificationIntent.objects.filter(event_type="refund.settled").count(),
+            2,
+        )
+        # Replays/echoes for either gateway id add nothing.
+        self.assertEqual(
+            notifications.replay_pending_notification_intents().examined, 0
+        )
+        notifications.enqueue_durable(
+            AuditEvent.EventType.REFUND_SETTLED,
+            {"order": order, "refund_amount": "100.00 INR"},
+            occurrence="rfnd_A110",
+        )
+        self.assertEqual(
+            NotificationOutbox.objects.filter(event_type="refund.settled").count(), 2
+        )
+        self.assertEqual(notifications.drain_notifications().sent, 2)
+        self.assertEqual(len(mail.outbox), 2)
+
+    def test_settle_enqueue_failure_still_settles_then_replays_once(self):
+        buyer = self.make_user("dur-buyer2")
+        order = self._captured(buyer)
+        with mock.patch.object(
+            notifications, "enqueue", side_effect=RuntimeError("outbox down")
+        ):
+            with self.assertLogs("common.notifications", level="WARNING") as logs:
+                receipt = self._settle(order)
+        joined = "\n".join(logs.output)
+        self.assertRegex(
+            joined,
+            r"(?m)^ERROR:common\.notifications:notification enqueue failed; "
+            r"intent persisted for replay event=",
+        )
+        self.assertRegex(
+            joined,
+            r"(?m)^WARNING:common\.notifications:notification intent enqueue "
+            r"failed, will replay pk=",
+        )
+        self.assertEqual(receipt.refund.status, "processed")
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, "partially_refunded")
+        self.assertEqual(NotificationOutbox.objects.count(), 0)
+        intent = NotificationIntent.objects.get(event_type="refund.settled")
+        self.assertEqual(intent.status, NotificationIntent.Status.PENDING)
+        result = notifications.replay_pending_notification_intents()
+        self.assertEqual((result.delivered, result.failed, result.dead), (1, 0, 0))
+        self.assertEqual(
+            NotificationOutbox.objects.filter(event_type="refund.settled").count(), 1
+        )
+        intent.refresh_from_db()
+        self.assertEqual(intent.status, NotificationIntent.Status.DONE)
+        again = notifications.replay_pending_notification_intents()
+        self.assertEqual(again.examined, 0)
+        self.assertEqual(
+            NotificationOutbox.objects.filter(event_type="refund.settled").count(), 1
+        )
+        self.assertEqual(notifications.drain_notifications().sent, 1)
+        self.assertEqual(len(mail.outbox), 1)
+
+
+@tag("notifications")
+class ReturnNotificationTests(ApiTestCase):
+    def _return(self, user, number="ORD-110-RET"):
+        order = _order(user, number=number, payment_status="pending")
+        rr = ReturnRequest.objects.create(
+            order=order, reason_code="damaged", status="requested"
+        )
+        request = RequestFactory().post("/")
+        request.user = user
+        return order, rr, request
+
+    def test_approved_then_received_each_mail_once(self):
+        buyer = self.make_user("ret-buyer")
+        order, rr, request = self._return(buyer)
+        transition_return(request, rr, from_status="requested", to_status="approved")
+        rr.refresh_from_db()
+        self.assertEqual(rr.status, "approved")
+        transition_return(request, rr, from_status="approved", to_status="received")
+        rr.refresh_from_db()
+        self.assertEqual(rr.status, "received")
+        self.assertIsNotNone(rr.received_at)
+        approved = NotificationOutbox.objects.filter(event_type="return.approved")
+        received = NotificationOutbox.objects.filter(event_type="return.received")
+        self.assertEqual(approved.count(), 1)
+        self.assertEqual(received.count(), 1)
+        self.assertEqual(approved.get().payload["return_request"]["pk"], rr.pk)
+        self.assertEqual(notifications.drain_notifications().sent, 2)
+        self.assertEqual(len(mail.outbox), 2)
+        by_subject = {m.subject: m for m in mail.outbox}
+        approved_mail = by_subject[
+            f"Your Perfume Store order {order.order_number} return was approved"
+        ]
+        received_mail = by_subject[
+            f"Your Perfume Store order {order.order_number} return was received"
+        ]
+        for msg in (approved_mail, received_mail):
+            self.assertEqual(msg.to, [buyer.email])
+            self.assertIn(f"Order number: {order.order_number}", msg.body)
+        self.assertIn("Your return was approved!", approved_mail.body)
+        self.assertIn("We received your return!", received_mail.body)
+
+    def test_approved_enqueue_failure_never_refuses_transition(self):
+        buyer = self.make_user("ret-buyer2")
+        order, rr, request = self._return(buyer, number="ORD-110-RET2")
+        with mock.patch.object(
+            notifications, "enqueue", side_effect=RuntimeError("outbox down")
+        ):
+            transition_return(
+                request, rr, from_status="requested", to_status="approved"
+            )
+        rr.refresh_from_db()
+        self.assertEqual(rr.status, "approved")
+        self.assertEqual(NotificationOutbox.objects.count(), 0)
+        intent = NotificationIntent.objects.get(event_type="return.approved")
+        self.assertEqual(intent.status, NotificationIntent.Status.PENDING)
+        self.assertEqual(
+            notifications.replay_pending_notification_intents().delivered, 1
+        )
+        self.assertEqual(
+            NotificationOutbox.objects.filter(event_type="return.approved").count(), 1
+        )
+
+
+@tag("notifications")
+class DurableIntentReplayTests(ApiTestCase):
+    def test_transition_enqueue_failure_replays_exactly_once(self):
+        buyer = self.make_user("dur-trans")
+        order = _order(buyer, number="ORD-110-TR")
+        with mock.patch.object(
+            notifications, "enqueue", side_effect=RuntimeError("outbox down")
+        ):
+            notify_transition(order, "confirmed", "shipped")
+        self.assertEqual(NotificationOutbox.objects.count(), 0)
+        intent = NotificationIntent.objects.get(event_type="order.shipped")
+        self.assertEqual(intent.status, NotificationIntent.Status.PENDING)
+        self.assertEqual(
+            notifications.replay_pending_notification_intents().delivered, 1
+        )
+        self.assertEqual(
+            notifications.replay_pending_notification_intents().examined, 0
+        )
+        self.assertEqual(NotificationOutbox.objects.count(), 1)
+        self.assertEqual(notifications.drain_notifications().sent, 1)
+        self.assertEqual(len(mail.outbox), 1)
+
+    def test_poison_context_dead_letters_after_bound_with_alert(self):
+        buyer = self.make_user("dur-poison")
+        order = _order(buyer, number="ORD-110-POISON")
+        order2 = _order(buyer, number="ORD-110-POISON2")
+        intent = notifications.enqueue_durable(
+            AuditEvent.EventType.ORDER_PAID,
+            {"order": order, "note": "x" * 201},
+        )
+        intent2 = notifications.enqueue_durable(
+            AuditEvent.EventType.ORDER_SHIPPED,
+            {"order": order2, "note": "y" * 201},
+        )
+        for row in (intent, intent2):
+            row.refresh_from_db()
+            self.assertEqual(row.status, NotificationIntent.Status.PENDING)
+            self.assertEqual(row.attempts, 1)
+            self.assertTrue(row.last_error.startswith("NotificationPayloadError:"))
+        self.assertEqual(NotificationOutbox.objects.count(), 0)
+        with mock.patch("ops.alerts.notify_background_job_failure") as alert:
+            results = [
+                notifications.replay_pending_notification_intents() for _ in range(3)
+            ]
+            self.assertEqual([r.dead for r in results], [0, 0, 0])
+            with self.assertLogs("common.notifications", level="ERROR") as logs:
+                final = notifications.replay_pending_notification_intents()
+            self.assertRegex(
+                "\n".join(logs.output),
+                r"(?m)^ERROR:common\.notifications:notification intent "
+                r"dead-lettered pk=",
+            )
+        self.assertEqual(final.dead, 2)
+        self.assertEqual(final.examined, 2)
+        for row in (intent, intent2):
+            row.refresh_from_db()
+            self.assertEqual(row.status, NotificationIntent.Status.DEAD)
+            self.assertEqual(row.attempts, 5)
+        self.assertEqual(alert.call_count, 2)
+        self.assertIn("dead-lettered", alert.call_args.args[0])
+        self.assertEqual(NotificationOutbox.objects.count(), 0)
+        self.assertEqual(
+            notifications.replay_pending_notification_intents().examined, 0
+        )
+
+    def test_intent_bound_setting_and_write_failure(self):
+        from django.test import override_settings
+
+        buyer = self.make_user("dur-bound")
+        order = _order(buyer, number="ORD-110-BOUND")
+        with override_settings(NOTIFICATION_INTENT_MAX_ATTEMPTS=2):
+            intent = notifications.enqueue_durable(
+                AuditEvent.EventType.ORDER_PAID,
+                {"order": order, "note": "z" * 201},
+            )
+            with mock.patch("ops.alerts.notify_background_job_failure") as alert:
+                result = notifications.replay_pending_notification_intents()
+            self.assertEqual(result.dead, 1)
+        intent.refresh_from_db()
+        self.assertEqual(intent.status, NotificationIntent.Status.DEAD)
+        self.assertEqual(intent.attempts, 2)
+        self.assertEqual(alert.call_count, 1)
+        # Intent-write failure: returns None, logs critical, enqueues nothing.
+        with mock.patch.object(
+            NotificationIntent.objects,
+            "get_or_create",
+            side_effect=RuntimeError("db write refused"),
+        ):
+            with self.assertLogs("common.notifications", level="ERROR") as logs:
+                result_none = notifications.enqueue_durable(
+                    AuditEvent.EventType.ORDER_PAID, {"order": order}
+                )
+        self.assertIsNone(result_none)
+        self.assertRegex(
+            "\n".join(logs.output),
+            r"(?m)^ERROR:common\.notifications:notification intent could not "
+            r"be persisted event=",
+        )
+
+    def test_unknown_event_intent_dead_letters_with_reason(self):
+        intent = NotificationIntent.objects.create(
+            event_type="order.teleported", payload={"order": {"pk": 1}}
+        )
+        for _ in range(5):
+            notifications.replay_pending_notification_intents()
+        intent.refresh_from_db()
+        self.assertEqual(intent.status, NotificationIntent.Status.DEAD)
+        self.assertEqual(intent.attempts, 5)
+        self.assertEqual(
+            intent.last_error,
+            "LookupError: no notification registered for 'order.teleported'",
+        )
+
+    def test_replay_counters_and_batch_bounds(self):
+        from django.test import override_settings
+
+        buyer = self.make_user("dur-count")
+        orders = [_order(buyer, number=f"ORD-110-C{i}") for i in range(2)]
+        with mock.patch.object(
+            notifications, "enqueue", side_effect=RuntimeError("outbox down")
+        ):
+            for order in orders:
+                notifications.enqueue_durable(
+                    AuditEvent.EventType.ORDER_SHIPPED, {"order": order}
+                )
+        self.assertEqual(
+            NotificationIntent.objects.filter(
+                status=NotificationIntent.Status.PENDING
+            ).count(),
+            2,
+        )
+        # Explicit batch bound: only the oldest intent is examined.
+        bounded = notifications.replay_pending_notification_intents(batch_size=1)
+        self.assertEqual(bounded.examined, 1)
+        self.assertEqual(bounded.delivered, 1)
+        self.assertEqual(type(bounded).__name__, "IntentReplayResult")
+        # Setting bound: same one-row limit via the drain batch setting.
+        with override_settings(NOTIFICATION_OUTBOX_DRAIN_BATCH_SIZE=1):
+            order3 = _order(buyer, number="ORD-110-C3")
+            with mock.patch.object(
+                notifications, "enqueue", side_effect=RuntimeError("outbox down")
+            ):
+                notifications.enqueue_durable(
+                    AuditEvent.EventType.ORDER_SHIPPED, {"order": order3}
+                )
+            # Two PENDING now; a setting-bounded replay examines exactly one.
+            self.assertEqual(
+                NotificationIntent.objects.filter(
+                    status=NotificationIntent.Status.PENDING
+                ).count(),
+                2,
+            )
+            got = notifications.replay_pending_notification_intents()
+            self.assertEqual(got.examined, 1)
+        # Failure counters across a mixed pass.
+        with mock.patch.object(
+            notifications, "enqueue", side_effect=RuntimeError("still down")
+        ):
+            failed_pass = notifications.replay_pending_notification_intents()
+        self.assertEqual(failed_pass.examined, failed_pass.failed)
+        self.assertGreaterEqual(failed_pass.failed, 1)
+        done_pass = notifications.replay_pending_notification_intents()
+        self.assertEqual(done_pass.delivered, done_pass.examined)
+        self.assertEqual(done_pass.failed, 0)
+        for row in NotificationIntent.objects.filter(event_type="order.shipped"):
+            row.refresh_from_db()
+            if row.status == NotificationIntent.Status.DONE:
+                self.assertEqual(row.last_error, "")
+
+    def test_handler_passthrough_and_missing_order_labels(self):
+        buyer = self.make_user("dur-label")
+        order = _order(buyer, number="ORD-110-LBL")
+        refund = Refund.objects.create(
+            order=order,
+            amount=Decimal("10.00"),
+            reason="label pin",
+            kind=Refund.Kind.PARTIAL,
+            status=Refund.Status.PROCESSED,
+        )
+        rr = ReturnRequest.objects.create(
+            order=order, reason_code="damaged", status="approved"
+        )
+        cases = [
+            (AuditEvent.EventType.REFUND_SETTLED, {"refund": refund}),
+            (AuditEvent.EventType.RETURN_APPROVED, {"return_request": rr}),
+            (AuditEvent.EventType.RETURN_RECEIVED, {"return_request": rr}),
+        ]
+        for event_type, extra in cases:
+            with self.subTest(event_type=event_type):
+                with self.assertLogs("common.notifications", level="WARNING") as logs:
+                    notifications.dispatch(event_type, {})
+                self.assertIn(
+                    f"dispatch {event_type}: missing order in context",
+                    "\n".join(logs.output),
+                )
+                captured = {}
+
+                def fake_send(template, context, subject, recipient, **kw):
+                    captured.update(context)
+
+                with mock.patch.object(notifications, "send_email", fake_send):
+                    notifications._EVENT_HANDLERS[event_type]({"order": order, **extra})
+                for key, value in extra.items():
+                    self.assertIs(captured[key], value)
+
+    def test_bookkeeping_failures_never_raise_into_caller(self):
+        # Devin #194: DONE-stamp and failure-record writes failing must not
+        # escape enqueue_durable into the caller's money transaction.
+        from django.db.models.query import QuerySet
+
+        buyer = self.make_user("dur-book")
+        order = _order(buyer, number="ORD-110-BOOK")
+        with mock.patch.object(
+            notifications, "enqueue", side_effect=RuntimeError("outbox down")
+        ):
+            intent = notifications.enqueue_durable(
+                AuditEvent.EventType.ORDER_PAID, {"order": order}
+            )
+        intent.refresh_from_db()
+        self.assertEqual(intent.status, NotificationIntent.Status.PENDING)
+        # DONE stamp fails: enqueue succeeded (outbox row exists), no raise,
+        # intent stays PENDING; replay then marks DONE with no second row.
+        with mock.patch.object(
+            QuerySet, "update", side_effect=RuntimeError("statement timeout")
+        ):
+            again = notifications.enqueue_durable(
+                AuditEvent.EventType.ORDER_PAID, {"order": order}
+            )
+        self.assertEqual(again.pk, intent.pk)
+        again.refresh_from_db()
+        self.assertEqual(again.status, NotificationIntent.Status.PENDING)
+        self.assertEqual(
+            NotificationOutbox.objects.filter(event_type="order.paid").count(), 1
+        )
+        self.assertEqual(
+            notifications.replay_pending_notification_intents().delivered, 1
+        )
+        again.refresh_from_db()
+        self.assertEqual(again.status, NotificationIntent.Status.DONE)
+        self.assertEqual(
+            NotificationOutbox.objects.filter(event_type="order.paid").count(), 1
+        )
+        # Failure-record fails: enqueue raises AND the bookkeeping update
+        # raises; enqueue_durable still returns the intent, never raises.
+        order2 = _order(buyer, number="ORD-110-BOOK2")
+        with (
+            mock.patch.object(
+                notifications, "enqueue", side_effect=RuntimeError("outbox down")
+            ),
+            mock.patch.object(
+                QuerySet, "update", side_effect=RuntimeError("statement timeout")
+            ),
+        ):
+            failed_intent = notifications.enqueue_durable(
+                AuditEvent.EventType.ORDER_PAID, {"order": order2}
+            )
+        self.assertIsNotNone(failed_intent)
+        failed_intent.refresh_from_db()
+        self.assertEqual(failed_intent.status, NotificationIntent.Status.PENDING)
+
+    def test_health_dead_letter_count_literal(self):
+        from ops.services import get_health
+
+        NotificationOutbox.objects.create(
+            event_type="order.paid", dedup_key="health-dead-110", status="dead"
+        )
+        NotificationIntent.objects.create(
+            event_type="order.paid",
+            dedup_key="health-dead-intent-110",
+            status="dead",
+        )
+        data = get_health()
+        self.assertEqual(data["checks"]["notification_dead_letters"], 2)
+        with mock.patch(
+            "orders.models.Order.objects.filter", side_effect=Exception("db gone")
+        ):
+            down = get_health()
+        self.assertEqual(down["checks"]["notification_dead_letters"], 0)
+
+    def test_immediate_success_clears_prior_error(self):
+        buyer = self.make_user("dur-clear")
+        order = _order(buyer, number="ORD-110-CLEAR")
+        with mock.patch.object(
+            notifications, "enqueue", side_effect=RuntimeError("outbox down")
+        ):
+            intent = notifications.enqueue_durable(
+                AuditEvent.EventType.ORDER_PAID, {"order": order}
+            )
+        intent.refresh_from_db()
+        self.assertEqual(intent.status, NotificationIntent.Status.PENDING)
+        self.assertNotEqual(intent.last_error, "")
+        again = notifications.enqueue_durable(
+            AuditEvent.EventType.ORDER_PAID, {"order": order}
+        )
+        self.assertEqual(again.pk, intent.pk)
+        again.refresh_from_db()
+        self.assertEqual(again.status, NotificationIntent.Status.DONE)
+        self.assertEqual(again.last_error, "")
+        self.assertEqual(
+            NotificationOutbox.objects.filter(event_type="order.paid").count(), 1
+        )
+
+    def test_replay_counters_two_in_one_pass(self):
+        buyer = self.make_user("dur-two")
+        orders = [_order(buyer, number=f"ORD-110-TWO{i}") for i in range(2)]
+        with mock.patch.object(
+            notifications, "enqueue", side_effect=RuntimeError("outbox down")
+        ):
+            for order in orders:
+                notifications.enqueue_durable(
+                    AuditEvent.EventType.ORDER_DELIVERED, {"order": order}
+                )
+        with mock.patch.object(
+            notifications, "enqueue", side_effect=RuntimeError("still down")
+        ):
+            failed_pass = notifications.replay_pending_notification_intents()
+        self.assertEqual(
+            (failed_pass.examined, failed_pass.failed, failed_pass.dead), (2, 2, 0)
+        )
+        done_pass = notifications.replay_pending_notification_intents()
+        self.assertEqual((done_pass.examined, done_pass.delivered), (2, 2))
+
+    def test_new_events_have_handlers_and_templates_render(self):
+        for event_type, template in [
+            (AuditEvent.EventType.REFUND_SETTLED, "refund_settled"),
+            (AuditEvent.EventType.RETURN_APPROVED, "return_approved"),
+            (AuditEvent.EventType.RETURN_RECEIVED, "return_received"),
+        ]:
+            with self.subTest(event_type=event_type):
+                self.assertNotIn(event_type, notifications.events_without_handler())
+                from django.template.loader import get_template
+
+                get_template(f"emails/{template}.txt")
